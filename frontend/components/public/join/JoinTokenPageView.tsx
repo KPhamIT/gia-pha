@@ -7,6 +7,8 @@ import LoadingSpinner from "@/components/icons/LoadingSpinner";
 import JoinPublicShell from "@/components/public/join/JoinPublicShell";
 import { api } from "@/lib/api";
 import { setStoredOrgAccessToken } from "@/lib/org/org-access";
+import { clearToken, getToken } from "@/lib/auth/session";
+import { useAuthStore } from "@/store/authStore";
 import { invalidateUserSettingsCache } from "@/lib/settings/user-settings-cache";
 import { UI } from "@/lib/constants/ui-strings";
 import { getErrorMessage } from "@/utils/errors";
@@ -28,8 +30,19 @@ export default function JoinTokenPageView({ token }: Props) {
     let cancelled = false;
     api.organizations
       .resolvePublic(token)
-      .then((org) => {
+      .then(async (org) => {
         if (cancelled) return;
+        // Phiên demo (thường tự đăng nhập từ landing) gắn org demo: backend ưu
+        // tiên org của user, còn authStore.refresh ghi đè lại org token → link
+        // join bị đưa về dòng họ demo. Bỏ phiên demo trước khi vào dòng họ mới.
+        if (getToken()) {
+          await useAuthStore.getState().refresh();
+          if (cancelled) return;
+          if (useAuthStore.getState().isDemo) {
+            clearToken();
+            useAuthStore.getState().clear();
+          }
+        }
         setStoredOrgAccessToken(org.accessToken);
         invalidateUserSettingsCache();
         router.replace("/book");
