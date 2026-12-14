@@ -124,6 +124,14 @@ API:
 | `assertOrgAccess(user, orgId)` | Service — ADMIN chỉ org mình |
 | `adminOrganizationId(user)` | Lấy orgId của ADMIN |
 
+### Phạm vi dòng họ của dữ liệu nghiệp vụ
+
+Dữ liệu theo dòng họ (person, sự kiện, …) **luôn lọc theo org**:
+
+- Đọc (`JwtOptionalGuard`): org = `OrganizationService.resolveDefaultOrganizationId(user, _, orgToken)` — org của user đăng nhập, hoặc org trong link join (`orgToken`, frontend tự gắn vào query). Khách không có link → không thấy dữ liệu.
+- Ghi: nạp bản ghi rồi `assertOrgMemberAccess(user, record.organizationId)` (SYSTEM mọi org; ADMIN/STANDARD chỉ org mình).
+- Ví dụ: `/event` (`EventService.resolveViewerOrgId`, `loadEventForMutation`).
+
 ### Thêm endpoint ghi mới — checklist
 
 1. Xác định feature key (hoặc `MutateGuard` nếu chỉ admin quản trị).

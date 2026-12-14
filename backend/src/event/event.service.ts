@@ -1,5 +1,12 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import type { Prisma } from '../../generated/prisma/client.js';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import type { Prisma, User } from '../../generated/prisma/client.js';
+import { assertOrgMemberAccess, isSystem } from '../auth/org-access.js';
+import { OrganizationService } from '../organization/organization.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CreateEventDto } from './dto/create-event.dto.js';
 import { UpdateEventDto } from './dto/update-event.dto.js';
@@ -11,15 +18,43 @@ import { UpdateDonationDto } from './dto/update-donation.dto.js';
 
 @Injectable()
 export class EventService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly organizationService: OrganizationService,
+  ) {}
 
-  private async getDefaultOrganization() {
-    const defaultName = 'Family Tree';
-    const existing = await this.prisma.organization.findFirst({
-      where: { name: defaultName },
-    });
-    if (existing) return existing;
-    return this.prisma.organization.create({ data: { name: defaultName } });
+  /**
+   * Dòng họ người xem đang xem: org của user đăng nhập, hoặc org trong link
+   * join (`orgToken`). Khách không có link → null (không thấy sự kiện nào).
+   */
+  private async resolveViewerOrgId(
+    user: User | null | undefined,
+    orgToken?: string,
+  ): Promise<number | null> {
+    try {
+      return await this.organizationService.resolveDefaultOrganizationId(
+        user,
+        undefined,
+        orgToken,
+      );
+    } catch (error) {
+      if (
+        error instanceof ForbiddenException ||
+        error instanceof BadRequestException ||
+        (error as { code?: string })?.code === 'P2025'
+      ) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /** Ghi sự kiện: SYSTEM mọi org; ADMIN/STANDARD chỉ org của mình. */
+  private async loadEventForMutation(user: User, id: number) {
+    const event = await this.prisma.event.findUnique({ where: { id } });
+    if (!event) throw new NotFoundException('Event not found');
+    assertOrgMemberAccess(user, event.organizationId);
+    return event;
   }
 
   /** Derived money/count stats shared by the list + detail responses. */
@@ -65,12 +100,13 @@ export class EventService {
     };
   }
 
-  async create(dto: CreateEventDto) {
-    const organization = dto.organizationId
-      ? await this.prisma.organization.findUnique({
-          where: { id: dto.organizationId },
-        })
-      : await this.getDefaultOrganization();
+  async create(user: User, dto: CreateEventDto, orgToken?: string) {
+    const organizationId =
+      await this.organizationService.resolveDefaultOrganizationId(
+        user,
+        isSystem(user) ? dto.organizationId : undefined,
+        orgToken,
+      );
 
     const event = await this.prisma.event.create({
       data: {
@@ -81,8 +117,7 @@ export class EventService {
         isLunar: dto.isLunar ?? false,
         amountPerPerson: dto.amountPerPerson ?? 0,
         maleOnly: dto.maleOnly ?? false,
-        organizationId:
-          organization?.id ?? (await this.getDefaultOrganization()).id,
+        organizationId,
       },
       include: {
         contributions: { select: { paid: true, amountPaid: true } },
@@ -96,13 +131,11 @@ export class EventService {
     };
   }
 
-  async findAll() {
-    return this.findEvents();
-  }
-
-  private async findEvents(organizationId?: number) {
+  async findAll(user: User | null | undefined, orgToken?: string) {
+    const organizationId = await this.resolveViewerOrgId(user, orgToken);
+    if (organizationId == null) return [];
     const events = await this.prisma.event.findMany({
-      where: organizationId != null ? { organizationId } : undefined,
+      where: { organizationId },
       orderBy: [{ eventDate: 'desc' }, { createdAt: 'desc' }],
       include: {
         contributions: { select: { paid: true, amountPaid: true } },
@@ -115,7 +148,23 @@ export class EventService {
     }));
   }
 
-  async findOne(id: number) {
+  async findOneForViewer(
+    id: number,
+    user: User | null | undefined,
+    orgToken?: string,
+  ) {
+    const organizationId = await this.resolveViewerOrgId(user, orgToken);
+    const event = await this.prisma.event.findUnique({
+      where: { id },
+      select: { organizationId: true },
+    });
+    if (!event || event.organizationId !== organizationId) {
+      throw new NotFoundException('Event not found');
+    }
+    return this.findOne(id);
+  }
+
+  private async findOne(id: number) {
     const event = await this.prisma.event.findUnique({
       where: { id },
       include: {
@@ -136,8 +185,8 @@ export class EventService {
     };
   }
 
-  async update(id: number, dto: UpdateEventDto) {
-    await this.ensureExists(id);
+  async update(user: User, id: number, dto: UpdateEventDto) {
+    await this.loadEventForMutation(user, id);
     await this.prisma.event.update({
       where: { id },
       data: {
@@ -158,21 +207,19 @@ export class EventService {
     return this.findOne(id);
   }
 
-  async remove(id: number) {
-    await this.ensureExists(id);
+  async remove(user: User, id: number) {
+    await this.loadEventForMutation(user, id);
     await this.prisma.event.delete({ where: { id } });
     return { id };
   }
 
   /** Apply many contribution updates in one transaction. amountPaid 0 removes the row. */
   async setContributions(
+    user: User,
     eventId: number,
     items: { personId: number; amountPaid: number }[],
   ) {
-    const event = await this.prisma.event.findUnique({
-      where: { id: eventId },
-    });
-    if (!event) throw new NotFoundException('Event not found');
+    const event = await this.loadEventForMutation(user, eventId);
 
     await this.prisma.$transaction(async (tx) => {
       for (const { personId, amountPaid } of items) {
@@ -197,6 +244,7 @@ export class EventService {
 
   /** Apply create / update / delete donation changes in one transaction. */
   async setDonations(
+    user: User,
     eventId: number,
     dto: {
       create: CreateDonationDto[];
@@ -204,7 +252,7 @@ export class EventService {
       remove: number[];
     },
   ) {
-    await this.ensureExists(eventId);
+    await this.loadEventForMutation(user, eventId);
 
     await this.prisma.$transaction(async (tx) => {
       for (const id of dto.remove) {
@@ -239,8 +287,8 @@ export class EventService {
     return this.findOne(eventId);
   }
 
-  async addDonation(eventId: number, dto: CreateDonationDto) {
-    await this.ensureExists(eventId);
+  async addDonation(user: User, eventId: number, dto: CreateDonationDto) {
+    await this.loadEventForMutation(user, eventId);
     await this.prisma.eventDonation.create({
       data: {
         eventId,
@@ -251,10 +299,12 @@ export class EventService {
   }
 
   async updateDonation(
+    user: User,
     eventId: number,
     donationId: number,
     dto: UpdateDonationDto,
   ) {
+    await this.loadEventForMutation(user, eventId);
     const donation = await this.prisma.eventDonation.findFirst({
       where: { id: donationId, eventId },
     });
@@ -267,7 +317,8 @@ export class EventService {
     return this.findOne(eventId);
   }
 
-  async removeDonation(eventId: number, donationId: number) {
+  async removeDonation(user: User, eventId: number, donationId: number) {
+    await this.loadEventForMutation(user, eventId);
     const donation = await this.prisma.eventDonation.findFirst({
       where: { id: donationId, eventId },
     });
@@ -341,10 +392,5 @@ export class EventService {
     }
 
     return data;
-  }
-
-  private async ensureExists(id: number) {
-    const event = await this.prisma.event.findUnique({ where: { id } });
-    if (!event) throw new NotFoundException('Event not found');
   }
 }
